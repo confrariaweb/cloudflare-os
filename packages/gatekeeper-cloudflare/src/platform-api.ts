@@ -282,6 +282,14 @@ export async function cfApiFetch<T>(
 }
 
 export const MAX_SCRIPT_CONTENT_BYTES = DOWNLOAD_BLOB_SPEC.maxBytes;
+/**
+ * Response-size cap for `GET .../versions/{id}?include=modules` JSON payloads.
+ * Base64 inflates decoded module bytes by 4/3, plus JSON metadata envelope overhead,
+ * so a 1 MiB Worker fits through `readTextCapped` before `parseVersionModulesContent`
+ * enforces `MAX_SCRIPT_CONTENT_BYTES` on the decoded modules.
+ */
+export const MAX_VERSION_MODULES_RESPONSE_BYTES =
+  Math.ceil((MAX_SCRIPT_CONTENT_BYTES * 4) / 3) + 256 * 1024;
 
 export interface CfApiRawBytesResult {
   bytes: Uint8Array;

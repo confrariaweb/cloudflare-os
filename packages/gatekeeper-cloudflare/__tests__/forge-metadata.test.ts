@@ -307,6 +307,17 @@ describe("Forge metadata compiler & runtime safety policy", () => {
         expect(action.forgeConfirmationText, tag).toBeTruthy();
       }
     }
+
+    // 1399.6: PUT/DELETE Worker secrets create & deploy a new Worker version, so both must be non-idempotent.
+    for (const opKey of [
+      "PUT /accounts/{account_id}/workers/scripts/{script_name}/secrets",
+      "DELETE /accounts/{account_id}/workers/scripts/{script_name}/secrets/{secret_name}",
+    ] as const) {
+      const outcome = CF_OPERATIONS[opKey].executionOutcome;
+      expect(outcome?.claimBeforeApply, opKey).toBe(true);
+      expect(outcome?.retry5xx, opKey).toBe(false);
+      expect(outcome?.unknownOnPostDispatchTransportError, opKey).toBe(true);
+    }
   });
 
   it("invokes real @cloudflare/forge parse() for x-gatekeeper delivery, x-forge-require-confirmation clamping, x-forge-sensitive extraction, and ASCII-only codegen", () => {

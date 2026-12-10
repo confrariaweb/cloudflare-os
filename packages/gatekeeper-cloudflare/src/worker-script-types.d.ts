@@ -136,8 +136,8 @@ export interface WorkerVersionSummary {
 export interface WorkerVersionDetail extends WorkerVersionSummary {
   /** Hashed script content ETag, when reported. */
   etag?: string;
-  /** Exported default handler names (for example, `["fetch"]`). */
-  handlers: string[];
+  /** Exported default handler names (for example, `["fetch"]`), when reported by Cloudflare. */
+  handlers?: string[];
   /** Compatibility date recorded on this version, when set. */
   compatibilityDate?: string;
   /** Compatibility flags recorded on this version. */
@@ -420,4 +420,6 @@ export interface CloudflareWorkerScriptSession {
    * or roll back the split first).
    */
   deleteSecret(name: string): Promise<WorkerSecretChangeResult>;
+  /** Permanently deletes the bound Worker script (irreversible). */
+  deleteScript(): Promise<DeleteWorkerScriptResult>;
 }
