@@ -12,10 +12,10 @@
 // paging position it needs as arguments, which is what lets the simulation be tested without a
 // Durable Object and keeps a page's result independent of what earlier pages returned.
 
-import type {
-  ChatListMessagesOptions, ChatMessageInfo, ChatReaction, ChatUser,
-} from "./chat-types";
+import type { ChatListMessagesOptions, ChatMessageInfo, ChatPostOptions, ChatReaction, ChatUser } from "./chat-types";
 import { chatTimeInWindow } from "./chat-api";
+import { botReplyCard } from "./chat-app-cards";
+import { chatCardsFromRaw } from "./chat-cards";
 
 type ChatActionBase = { submittedAt: number };
 
@@ -42,6 +42,12 @@ export type ChatSendMessageAction = ChatActionBase & {
    * posts only while they are still exactly who else is there.
    */
   recipients?: string[];
+  /**
+   * Set for, and only for, a Chat bot connection's post, which is sent as a card (see
+   * botReplyCard()) headed by the gadget's name and its owner's, `text` its Markdown body, with
+   * the gadget's card options as validatePostOptions() normalized them.
+   */
+  card?: { displayName: string; ownerName?: string } & ChatPostOptions;
 };
 
 /** A direct message or group chat that a queued send creates. */
@@ -130,18 +136,23 @@ export function pendingMessageInfo(
   self: ChatUser,
 ): ChatMessageInfo {
   const threadName = action.threadName ?? (action.startsThread ? pendingThreadName(id) : undefined);
+  // A card post reads back as Google returns it: no text of its own, its content in `cards` as
+  // chatCardsFromRaw() reads the card it will send.
+  const { card } = action;
+  const text = card ? "" : action.text;
+  const cards = card ? chatCardsFromRaw(botReplyCard({ ...card, text: action.text })) : [];
   return {
     id: pendingMessageName(id),
     spaceId: action.spaceName,
     ...(threadName !== undefined ? { threadId: threadName } : {}),
     sender: self,
-    text: action.text,
-    formattedText: action.text,
+    text,
+    formattedText: text,
     mentions: [],
     createdAt: new Date(action.submittedAt),
     isReply: action.threadName !== undefined,
     attachments: [],
-    cards: [],
+    cards,
     buttons: [],
     reactions: [],
     pending: true,

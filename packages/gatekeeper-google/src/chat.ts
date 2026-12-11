@@ -46,7 +46,7 @@ import {
   chatSpaceId, chatSpaceNameFromIdOrUrl, chatThreadParts, chatUserName, validateChatEmoji,
   validateChatSpaceId, validateChatThreadId, validateChatWindow, type ChatSpaceRaw,
 } from "./chat-api";
-import { botSignature } from "./chat-addressing";
+import { botReplyCard, requireCardFits, validatePostOptions } from "./chat-app-cards";
 import { CHAT_APP_USER, chatAppConfigured, chatAppTokens, type ChatAppEnv } from "./chat-app";
 import {
   ChatAction, ChatNewConversation, ChatSendMessageAction, PendingChatAction, chatActionSpaceName,
@@ -57,7 +57,7 @@ import type {
   Cursor, ChatAttachment, ChatAttachmentInfo,
   ChatListMessagesOptions, ChatListSpacesOptions,
   ChatMembership, ChatMessage, ChatMessageEntry, ChatMessageInfo,
-  ChatMessageSearch, ChatPerson, ChatReaction, ChatSession, ChatSpaceMessageSearch,
+  ChatMessageSearch, ChatPerson, ChatPostOptions, ChatReaction, ChatSession, ChatSpaceMessageSearch,
   ChatSpace, ChatSpaceEntry, ChatSpaceInfo, ChatSubscribeOptions, ChatUser, ChatThread, ChatThreadEntry,
   ChatThreadInfo, ChatWindow,
 } from "./chat-types";
@@ -380,12 +380,12 @@ type ChatContext = {
             options: ChatSubscribeOptions): Promise<void>;
   /**
    * Set on a Chat bot connection, whose writes go through `api` as the Chat app (`self`), each
-   * message's first line `prefix`. Reads still use the connected user's `ChatContext.api`.
-   * `queued` tells the conversation's driver, best effort, that the post `actionId` was queued for
-   * approval (see ChatHookDriver.queued()).
+   * message a card headed by `displayName` and, when known, `ownerName`. Reads still use the
+   * connected user's `ChatContext.api`. `queued` tells the conversation's driver, best effort,
+   * that the post `actionId` was queued for approval (see ChatHookDriver.queued()).
    */
   readonly app?: {
-    api: ChatApi; self: ChatUser; prefix: string; displayName: string; connectionId: string;
+    api: ChatApi; self: ChatUser; displayName: string; ownerName?: string; connectionId: string;
     queued(spaceName: string, threadName: string | undefined, queuedAt: number, messageId: string | undefined,
            actionId: number): Promise<void>;
   };
@@ -756,29 +756,51 @@ async function undo(api: ChatApi, self: ChatUser, info: ChatRevertInfo): Promise
 
 // ── Outgoing messages ───────────────────────────────────────────────
 
-function validateMessageText(text: string): string {
-  if (text.trim().length === 0) throw new Error("A message needs some text.");
+/** `text` if it fits in one message and, unless `allowBlank`, says something. */
+function validateMessageText(text: string, allowBlank = false): string {
+  if (!allowBlank && text.trim().length === 0) throw new Error("A message needs some text.");
   if (new TextEncoder().encode(text).byteLength > MAX_CHAT_MESSAGE_BYTES) {
     throw new Error(`A Chat message must be at most ${MAX_CHAT_MESSAGE_BYTES} bytes.`);
   }
   return text;
 }
 
+/** Whether `options` sets anything only a Chat bot connection's card shows, an empty list included. */
+function hasCardOptions(options?: ChatPostOptions): boolean {
+  if (typeof options !== "object" || options === null) return false;
+  const { heading, fields, notice, links, details } = options;
+  return [heading, fields, notice, links, details].some(value => value !== undefined);
+}
+
 /**
  * Queue one outgoing text message for approval and return how it reads while pending.
  *
  * Shared by space sends, thread/message replies, which name a thread, and sends to exactly some
- * people in their existing group chat, which name those people.
+ * people in their existing group chat, which name those people. On a Chat bot connection the
+ * message is a card (see botReplyCard()), which `options` may add a heading, fields, a notice,
+ * links and details to; its `text` may then be blank where a heading or fields say something.
  */
 async function queueChatMessage(
   ctx: ChatContext,
   spaceName: string,
   text: string,
-  { threadName, recipients, replyToMessage }: { threadName?: string; recipients?: string[]; replyToMessage?: string } = {},
+  { threadName, recipients, replyToMessage, options }:
+    { threadName?: string; recipients?: string[]; replyToMessage?: string; options?: ChatPostOptions } = {},
 ): Promise<ChatMessageInfo> {
-  // On a Chat bot connection the approver sees, and Google is sent, the gadget's signature line too.
-  const body = ctx.app
-    ? validateMessageText(`${ctx.app.prefix}\n${validateMessageText(text)}`) : validateMessageText(text);
+  let body: string;
+  let card: ChatSendMessageAction["card"];
+  if (ctx.app) {
+    const extras = validatePostOptions(options);
+    body = validateMessageText(text, extras.heading !== undefined || extras.fields !== undefined);
+    card = { displayName: ctx.app.displayName, ...(ctx.app.ownerName ? { ownerName: ctx.app.ownerName } : {}), ...extras };
+    // Checked as it will be sent, before anyone is asked to approve it.
+    requireCardFits(botReplyCard({ ...card, text: body }));
+  } else {
+    body = validateMessageText(text);
+    if (hasCardOptions(options)) {
+      throw new Error("Card options (heading, fields, notice, links, details) are only available on a Chat bot connection.");
+    }
+  }
   requireInScope(ctx, spaceName);
   requireThreadInScope(ctx, threadName);
   const info = await ctx.api.getSpace(spaceName);
@@ -799,19 +821,38 @@ async function queueChatMessage(
     requestId: crypto.randomUUID(),
     ...(recipients ? { recipients } : {}),
     ...(ctx.app && replyToMessage !== undefined ? { replyToMessage } : {}),
+    ...(card ? { card } : {}),
     submittedAt: Date.now(),
   };
   const recipient = await describeConversation(ctx.api, info, ctx.self.id);
   const where = `${spaceLabel(recipient)}${threadName !== undefined ? `, as a reply in thread ${threadName}` : ""}`;
   let actionKind = SEND_MESSAGE_ACTION;
   if (ctx.app) actionKind = threadName !== undefined || info.type === "directMessage" ? APP_REPLY_ACTION : APP_POST_ACTION;
+  // The gadget's name is plain (see validateChatBotName()); its owner's, a Google profile's, is
+  // shown as a field so that it reads literally.
+  const description = buildDescription(ctx.app
+    ? `Post a message as the Cloudflare OS app, signed "${ctx.app.displayName}", in ${where}.`
+    : `Post a message as ${userLabel(ctx.self)} in ${where}.`);
+  if (card?.ownerName) description.inline("Subtitle", `${card.ownerName}'s gadget`);
+  // Everything the card shows besides its header, in its order, so that the approver sees all it
+  // posts, each part apart: icons and styles too. Labels are the gatekeeper's own; whatever the
+  // gadget wrote is a value.
+  if (card?.heading) {
+    description.inline("Heading", card.heading.title);
+    if (card.heading.subtitle !== undefined) description.inline("Heading subtitle", card.heading.subtitle);
+    if (card.heading.icon !== undefined) description.inline("Heading icon", card.heading.icon);
+  }
+  if (body.trim().length > 0) description.verbatim("Message", body);
+  if (card?.fields) description.json("Fields", card.fields);
+  if (card?.notice !== undefined) description.verbatim("Notice", card.notice);
+  if (card?.details) {
+    if (card.details.title !== undefined) description.inline("Details title", card.details.title);
+    description.verbatim("Details", card.details.text);
+  }
+  if (card?.links !== undefined) description.json("Links", card.links);
   const id = await submitChatAction(ctx, action, {
     title: sanitizeTitle(`Send a Google Chat message to ${recipient.name ?? spaceName}`),
-    ...buildDescription(ctx.app
-      ? `Post a message as the Cloudflare OS app, signed "${ctx.app.displayName}", in ${where}.`
-      : `Post a message as ${userLabel(ctx.self)} in ${where}.`)
-      .verbatim("Message", body)
-      .finish(),
+    ...description.finish(),
     implementsRevert: true,
     actionKind,
     autoApprovable: true,
@@ -1219,8 +1260,8 @@ class ChatSpaceImpl extends ChatRpcTarget implements ChatSpace {
     return membership;
   }
 
-  async post(text: string): Promise<ChatMessageEntry> {
-    return postedEntry(this.ctx, await queueChatMessage(this.ctx, this.#spaceName, text));
+  async post(text: string, options?: ChatPostOptions): Promise<ChatMessageEntry> {
+    return postedEntry(this.ctx, await queueChatMessage(this.ctx, this.#spaceName, text, { options }));
   }
 
   async subscribeNewMessages(hook: RpcStub<ChatMessageHookTarget>, options: ChatSubscribeOptions = {}): Promise<void> {
@@ -1271,10 +1312,10 @@ class ChatThreadImpl extends ChatRpcTarget implements ChatThread {
       thread.spaceName);
   }
 
-  async post(text: string): Promise<ChatMessageEntry> {
+  async post(text: string, options?: ChatPostOptions): Promise<ChatMessageEntry> {
     const thread = resolveThread(this.ctx, this.#name);
     return postedEntry(this.ctx,
-      await queueChatMessage(this.ctx, thread.spaceName, text, { threadName: this.#name }));
+      await queueChatMessage(this.ctx, thread.spaceName, text, { threadName: this.#name, options }));
   }
 
   async subscribeNewMessages(hook: RpcStub<ChatMessageHookTarget>, options: ChatSubscribeOptions = {}): Promise<void> {
@@ -1344,7 +1385,7 @@ class ChatMessageImpl extends ChatRpcTarget implements ChatMessage {
     return this.#read();
   }
 
-  async reply(text: string): Promise<ChatMessageEntry> {
+  async reply(text: string, options?: ChatPostOptions): Promise<ChatMessageEntry> {
     const info = await this.#read();
     requireKnownThread(this.ctx, this.#name);
     if (info.threadId === undefined) {
@@ -1355,6 +1396,7 @@ class ChatMessageImpl extends ChatRpcTarget implements ChatMessage {
     return postedEntry(this.ctx, await queueChatMessage(this.ctx, info.spaceId, text, {
       threadName: info.threadId,
       ...(pendingMessageActionId(info.id) === undefined ? { replyToMessage: info.id } : {}),
+      options,
     }));
   }
 
@@ -1800,7 +1842,7 @@ export class GoogleChatGatekeeperImpl
       subscribe: (spaceName, threadName, hook, options) =>
         this.#subscribe(queue, self, spaceName, threadName, hook, options),
       ...(app ? { app: {
-        api: this.#appApi(), self: CHAT_APP_USER, prefix: botSignature(app.displayName, self.name),
+        api: this.#appApi(), self: CHAT_APP_USER, ...(self.name ? { ownerName: self.name } : {}),
         displayName: app.displayName, connectionId: this.#connectionId(),
         queued: (spaceName, threadName, queuedAt, messageId, actionId) =>
           this.#settleNotes(spaceName, threadName, messageId, { outcome: "queued", before: queuedAt, actionId }),
@@ -1980,11 +2022,14 @@ export class GoogleChatGatekeeperImpl
           ? await this.#conversationFor(api, store, actionId, action, recipients)
           : { spaceName: action.spaceName, posted: undefined };
         const needsThread = threadName !== undefined || action.startsThread === true;
+        // A Chat bot connection posts only cards, every one of its sends queued with its card.
+        if (app && !action.card) throw new Error("This Chat bot reply is missing its card payload. Deny this message.");
+        const content = app ? botReplyCard({ ...action.card!, text: action.text }) : { text: action.text };
         const post = async () => {
           // The request id makes Chat itself idempotent, so a retry after a lost response returns
           // the message the first attempt created rather than posting a second one.
           const { id } = await store.attemptWrite(actionId, () => api.createMessage(spaceName, {
-            text: action.text,
+            ...content,
             ...(threadName !== undefined ? { threadName } : {}),
           }, {
             requestId: action.requestId,
