@@ -203,8 +203,20 @@ export function classifyCloudflareUpstreamError(
  * Raw upstream `errors[].message` strings are NEVER echoed into error messages or telemetry.
  */
 export class CloudflareUpstreamError extends GatekeeperUpstreamError {
-  constructor(method: string, path: string, classification: ClassifiedCloudflareError) {
+  /**
+   * True when Cloudflare returned a structured JSON envelope with `success: false`,
+   * proving the provider explicitly rejected the request rather than failing ambiguously.
+   */
+  readonly explicitEnvelopeFailure: boolean;
+
+  constructor(
+    method: string,
+    path: string,
+    classification: ClassifiedCloudflareError,
+    options?: { readonly explicitEnvelopeFailure?: boolean },
+  ) {
     super("Cloudflare", method, path, classification);
     this.name = "CloudflareUpstreamError";
+    this.explicitEnvelopeFailure = options?.explicitEnvelopeFailure === true;
   }
 }
